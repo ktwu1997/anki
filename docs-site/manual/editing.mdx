@@ -551,6 +551,19 @@ can use. Of note:
 While reviewing IO Cards a "Toggle Masks" button will appear just below the image.
 This button will temporarily clear all shapes of the note when using "Hide All, Guess One" mode.
 
+### Styling answer highlights
+
+To add a translucent highlight over the revealed area on the answer side,
+open the **Cards** screen for the Image Occlusion note type and select
+[Styling](./templates/styling#card-styling). In the `#image-occlusion-canvas`
+rule, set `--highlight-shape-color` to a color with an alpha value, such as
+`#ff8e8e80`.
+
+The last two hex digits control opacity. The default `#ff8e8e00` leaves the
+fill fully transparent. In `#ff8e8e80`, the fill is about 50% opaque, so the
+image beneath it stays visible. A six-digit hex color is fully opaque and
+covers the revealed area.
+
 ## Inputting Non-Latin Characters and Accents
 
 All modern computers have built-in support for typing accents and

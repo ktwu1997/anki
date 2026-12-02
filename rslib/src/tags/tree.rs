@@ -60,7 +60,10 @@ fn add_missing_parents(tags: &mut Vec<Tag>) {
 fn tags_to_tree(mut tags: Vec<Tag>) -> TagTreeNode {
     add_missing_parents(&mut tags);
     for tag in &mut tags {
-        tag.name = tag.name.replace("::", "\x1f");
+        // Use the same rightmost separators as immediate parent lookup.
+        let mut components: Vec<_> = tag.name.rsplit("::").collect();
+        components.reverse();
+        tag.name = components.join("\x1f");
     }
     tags.sort_unstable_by(|a, b| UniCase::new(&a.name).cmp(&UniCase::new(&b.name)));
     let mut top = TagTreeNode::default();
@@ -136,6 +139,32 @@ mod test {
 
     fn leaf(name: &str, level: u32) -> TagTreeNode {
         node(name, level, vec![])
+    }
+
+    #[test]
+    fn tree_preserves_tags_with_overlapping_separators() -> Result<()> {
+        let mut col = Collection::new();
+        let notetype = col.get_notetype_by_name("Basic")?.unwrap();
+        let mut note = notetype.new_note();
+        note.tags = vec!["a:::b".into(), "a:::b:::c".into(), "a:1".into()];
+        col.add_note(&mut note, DeckId(1))?;
+
+        assert_eq!(
+            col.tag_tree()?,
+            node(
+                "",
+                0,
+                vec![
+                    node(
+                        "a:",
+                        1,
+                        vec![leaf("b", 2), node("b:", 2, vec![leaf("c", 3)])]
+                    ),
+                    leaf("a:1", 1),
+                ],
+            )
+        );
+        Ok(())
     }
 
     #[test]

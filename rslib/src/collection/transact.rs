@@ -14,7 +14,7 @@ impl Collection {
         let autocommit = self.storage.db.is_autocommit();
 
         self.storage.begin_rust_trx()?;
-        self.begin_undoable_operation(op);
+        let previous_undo_step = self.begin_undoable_operation(op);
 
         func(self)
             .and_then(|output| {
@@ -43,14 +43,18 @@ impl Collection {
                 Ok(OpOutput { output, changes })
             })
             // roll back on error
-            .or_else(|err| {
-                self.discard_undo_and_study_queues();
-                if autocommit {
-                    self.storage.rollback_trx()?;
+            .map_err(|err| {
+                let rollback = if autocommit {
+                    self.storage.rollback_trx()
                 } else {
-                    self.storage.rollback_rust_trx()?;
+                    self.storage.rollback_rust_trx()
+                };
+                if let Err(rollback_error) = rollback {
+                    self.discard_undo_and_study_queues();
+                    return rollback_error;
                 }
-                Err(err)
+                self.cancel_undoable_operation(previous_undo_step);
+                err
             })
     }
 

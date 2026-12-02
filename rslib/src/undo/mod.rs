@@ -37,6 +37,13 @@ enum UndoMode {
     Redoing,
 }
 
+#[derive(Debug)]
+struct CustomUndoCheckpoint {
+    last_step: usize,
+    redo_steps: Vec<UndoableOp>,
+    evicted_step: Option<UndoableOp>,
+}
+
 pub struct UndoStatus {
     pub undo: Option<Op>,
     pub redo: Option<Op>,
@@ -59,7 +66,10 @@ pub(crate) struct UndoManager {
     redo_steps: Vec<UndoableOp>,
     mode: UndoMode,
     current_step: Option<UndoableOp>,
+    // Operation IDs must remain unique after a merge or rollback.
     counter: usize,
+    last_step: usize,
+    pending_custom_step: Option<CustomUndoCheckpoint>,
 }
 
 impl UndoManager {
@@ -69,35 +79,62 @@ impl UndoManager {
         }
     }
 
-    fn begin_step(&mut self, op: Option<Op>) {
-        if op.is_none() {
-            self.undo_steps.clear();
-            self.redo_steps.clear();
-        } else if self.mode == UndoMode::NormalOp {
-            // a normal op clears the redo queue
-            self.redo_steps.clear();
-        }
+    fn begin_step(&mut self, op: Option<Op>) -> usize {
+        let previous_step = self.last_step;
         self.current_step = op.map(|op| UndoableOp {
             kind: op,
             timestamp: TimestampSecs::now(),
             changes: vec![],
             counter: {
                 self.counter += 1;
+                self.last_step = self.counter;
                 self.counter
             },
         });
+        previous_step
     }
 
     fn end_step(&mut self, skip_undo: bool) {
-        if let Some(step) = self.current_step.take() {
-            if step.has_changes() && !skip_undo {
-                if self.mode == UndoMode::Undoing {
-                    self.redo_steps.push(step);
-                } else {
-                    self.undo_steps.truncate(UNDO_LIMIT - 1);
-                    self.undo_steps.push_front(step);
-                }
+        let Some(step) = self.current_step.take() else {
+            self.clear();
+            return;
+        };
+        self.pending_custom_step = None;
+        if self.mode == UndoMode::NormalOp {
+            self.redo_steps.clear();
+        }
+        if step.has_changes() && !skip_undo {
+            if self.mode == UndoMode::Undoing {
+                self.redo_steps.push(step);
+            } else {
+                self.undo_steps.truncate(UNDO_LIMIT - 1);
+                self.undo_steps.push_front(step);
             }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.undo_steps.clear();
+        self.redo_steps.clear();
+        self.current_step = None;
+        self.pending_custom_step = None;
+    }
+
+    fn cancel_step(&mut self, previous_step: usize) {
+        // Undo/redo already took its previous step out of the queue.
+        if self.mode != UndoMode::NormalOp {
+            self.clear();
+            return;
+        }
+        self.current_step = None;
+        self.last_step = previous_step;
+        if let Some(checkpoint) = self.pending_custom_step.take() {
+            self.undo_steps.pop_front();
+            if let Some(step) = checkpoint.evicted_step {
+                self.undo_steps.push_back(step);
+            }
+            self.redo_steps = checkpoint.redo_steps;
+            self.last_step = checkpoint.last_step;
         }
     }
 
@@ -144,6 +181,7 @@ impl UndoManager {
             })
             .next()
             .or_invalid("target undo op not found")?;
+        self.pending_custom_step = None;
         let mut removed = vec![];
         for _ in 0..target_idx {
             removed.push(self.undo_steps.pop_front().unwrap());
@@ -152,7 +190,7 @@ impl UndoManager {
         for step in removed.into_iter().rev() {
             target.changes.extend(step.changes);
         }
-        self.counter = starting_from;
+        self.last_step = starting_from;
         Ok(OpChanges {
             op: target.kind.clone(),
             changes: StateChanges::from(&target.changes[..]),
@@ -162,8 +200,20 @@ impl UndoManager {
     /// Start a new step with a custom name, and return its associated
     /// counter value, which can be used with `merge_undoable_ops`.
     fn add_custom_step(&mut self, name: String) -> usize {
+        // If the following operation rolls back, restore the history that
+        // existed before this empty grouping step was added.
+        let checkpoint = CustomUndoCheckpoint {
+            last_step: self.last_step,
+            redo_steps: std::mem::take(&mut self.redo_steps),
+            evicted_step: if self.undo_steps.len() == UNDO_LIMIT {
+                self.undo_steps.pop_back()
+            } else {
+                None
+            },
+        };
         self.begin_step(Some(Op::Custom(name)));
         self.end_step(false);
+        self.pending_custom_step = Some(checkpoint);
         self.counter
     }
 }
@@ -179,6 +229,7 @@ impl Collection {
 
     pub fn undo(&mut self) -> Result<OpOutput<UndoOutput>> {
         if let Some(step) = self.state.undo.undo_steps.pop_front() {
+            self.state.undo.pending_custom_step = None;
             self.undo_inner(step, UndoMode::Undoing)
         } else {
             Err(AnkiError::UndoEmpty)
@@ -196,7 +247,7 @@ impl Collection {
         UndoStatus {
             undo: self.can_undo().cloned(),
             redo: self.can_redo().cloned(),
-            last_step: self.state.undo.counter,
+            last_step: self.state.undo.last_step,
         }
     }
 
@@ -214,9 +265,9 @@ impl Collection {
 }
 
 impl Collection {
-    /// If op is None, clears the undo/redo queues.
-    pub(crate) fn begin_undoable_operation(&mut self, op: Option<Op>) {
-        self.state.undo.begin_step(op);
+    /// If op is None, clears the undo/redo queues on commit.
+    pub(crate) fn begin_undoable_operation(&mut self, op: Option<Op>) -> usize {
+        self.state.undo.begin_step(op)
     }
 
     /// Called at the end of a successful transaction.
@@ -226,7 +277,12 @@ impl Collection {
     }
 
     pub(crate) fn discard_undo_and_study_queues(&mut self) {
-        self.state.undo.begin_step(None);
+        self.state.undo.clear();
+        self.clear_study_queues();
+    }
+
+    pub(crate) fn cancel_undoable_operation(&mut self, previous_step: usize) {
+        self.state.undo.cancel_step(previous_step);
         self.clear_study_queues();
     }
 
@@ -499,6 +555,54 @@ mod test {
         assert_eq!(col.storage.get_card(card.id)?.unwrap().due, 10);
 
         Ok(())
+    }
+
+    fn assert_failed_card_update_preserves_undo(add_custom_step: bool) -> Result<()> {
+        let mut col = Collection::new();
+        let notetype = col.get_notetype_by_name("Basic")?.unwrap();
+        let mut note = notetype.new_note();
+        col.add_note(&mut note, DeckId(1))?;
+        let mut card = col.get_first_card();
+        card.due = 10;
+        col.update_cards_maybe_undoable(vec![card.clone()], true)?;
+        card.due = 20;
+        col.update_cards_maybe_undoable(vec![card.clone()], true)?;
+        col.undo()?;
+        let before = col.undo_status();
+        assert_eq!(before.undo, Some(Op::UpdateCard));
+        assert_eq!(before.redo, Some(Op::UpdateCard));
+
+        let custom_step = add_custom_step.then(|| col.add_custom_undo_step("advance".into()));
+        let mut missing = card.clone();
+        missing.id = CardId(-1);
+        card.due = 30;
+        let result = col.update_cards_maybe_undoable(vec![card, missing], true);
+        assert!(matches!(result, Err(AnkiError::NotFound { .. })));
+        assert_eq!(col.get_first_card().due, 10);
+
+        let after = col.undo_status();
+        assert_eq!(after.undo, before.undo);
+        assert_eq!(after.redo, before.redo);
+        assert_eq!(after.last_step, before.last_step);
+        col.redo()?;
+        assert_eq!(col.get_first_card().due, 20);
+        if let Some(discarded_step) = custom_step {
+            let retry_step = col.add_custom_undo_step("advance".into());
+            assert!(retry_step > discarded_step);
+            assert!(col.merge_undoable_ops(discarded_step).is_err());
+            col.merge_undoable_ops(retry_step)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_card_update_preserves_undo() -> Result<()> {
+        assert_failed_card_update_preserves_undo(false)
+    }
+
+    #[test]
+    fn failed_card_update_discards_the_unused_custom_undo_step() -> Result<()> {
+        assert_failed_card_update_preserves_undo(true)
     }
 
     #[test]
